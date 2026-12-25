@@ -20,15 +20,4 @@ spring:
 
   flyway:
     enabled: true
-    locations: classpath:db/migration
-
-webhook:
-  delivery:
-    base-delay-seconds: 10
-    max-attempts: 5
-    connect-timeout-ms: 3000
-    read-timeout-ms: 5000
-    batch-size: 50
-    worker-threads: 20
-  security:
-    allow-private-ips: true
+    
