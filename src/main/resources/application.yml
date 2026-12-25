@@ -24,3 +24,11 @@ spring:
 jwt:
   secret: ${JWT_SECRET:local-dev-signing-key-for-hookrelay-minimum-32-chars}
   expiration-seconds: 86400
+
+admin:
+  email: ${ADMIN_EMAIL:admin@hookrelay.dev}
+  password: ${ADMIN_PASSWORD:admin12345}
+
+webhook:
+  security:
+    allow-private-ips: ${WEBHOOK_ALLOW_PRIVATE_IPS:true}

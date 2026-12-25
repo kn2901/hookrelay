@@ -4,6 +4,7 @@ import com.hookrelay.webhook_platform.dto.request.AuthRequest;
 import com.hookrelay.webhook_platform.dto.response.AuthResponse;
 import com.hookrelay.webhook_platform.dto.response.UserResponse;
 import com.hookrelay.webhook_platform.entity.User;
+import com.hookrelay.webhook_platform.entity.UserRole;
 import com.hookrelay.webhook_platform.repository.UserRepository;
 import com.hookrelay.webhook_platform.security.ApiKeyGenerator;
 import com.hookrelay.webhook_platform.security.TokenService;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.server.ResponseStatusException;
 
+import java.util.List;
 import java.util.UUID;
 
 @Service
@@ -35,7 +37,7 @@ public class AuthService {
     }
 
     @Transactional
-    public AuthResponse register(AuthRequest request) {
+    public UserResponse createClientUser(AuthRequest request) {
         String normalizedEmail = request.email().trim().toLowerCase();
 
         if (userRepository.existsByEmail(normalizedEmail)) {
@@ -45,10 +47,17 @@ public class AuthService {
         String passwordHash = passwordEncoder.encode(request.password());
         String apiKey = apiKeyGenerator.generate();
 
-        User user = userRepository.save(new User(normalizedEmail, passwordHash, apiKey));
-        String token = tokenService.generateToken(user);
+        User user = userRepository.save(
+                new User(normalizedEmail, passwordHash, apiKey, UserRole.CLIENT));
 
-        return new AuthResponse(token, user.getId(), user.getEmail(), user.getApiKey());
+        return toUserResponse(user);
+    }
+
+    @Transactional(readOnly = true)
+    public List<UserResponse> listAllUsers() {
+        return userRepository.findAll().stream()
+                .map(this::toUserResponse)
+                .toList();
     }
 
     @Transactional(readOnly = true)
@@ -65,7 +74,8 @@ public class AuthService {
         }
 
         String token = tokenService.generateToken(user);
-        return new AuthResponse(token, user.getId(), user.getEmail(), user.getApiKey());
+        return new AuthResponse(
+                token, user.getId(), user.getEmail(), user.getRole(), user.getApiKey());
     }
 
     @Transactional(readOnly = true)
@@ -74,6 +84,11 @@ public class AuthService {
                 .orElseThrow(() -> new ResponseStatusException(
                         HttpStatus.NOT_FOUND, "User not found"));
 
-        return new UserResponse(user.getId(), user.getEmail(), user.getApiKey(), user.getCreatedAt());
+        return toUserResponse(user);
+    }
+
+    private UserResponse toUserResponse(User user) {
+        return new UserResponse(
+                user.getId(), user.getEmail(), user.getRole(), user.getApiKey(), user.getCreatedAt());
     }
 }

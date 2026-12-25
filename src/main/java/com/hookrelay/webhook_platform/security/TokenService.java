@@ -33,6 +33,7 @@ public class TokenService {
                 .expiresAt(now.plusSeconds(expirationSeconds))
                 .subject(user.getId().toString())
                 .claim("email", user.getEmail())
+                .claim("scope", user.getRole().name())
                 .build();
 
         JwsHeader header = JwsHeader.with(MacAlgorithm.HS256).build();

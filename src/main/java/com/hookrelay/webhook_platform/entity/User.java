@@ -1,11 +1,6 @@
 package com.hookrelay.webhook_platform.entity;
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.GeneratedValue;
-import jakarta.persistence.GenerationType;
-import jakarta.persistence.Id;
-import jakarta.persistence.Table;
+import jakarta.persistence.*;
 
 import java.time.Instant;
 import java.util.UUID;
@@ -30,15 +25,20 @@ public class User {
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 20)
+    private UserRole role;
+
     public User() {
         // Required by JPA/Hibernate to instantiate the entity via reflection
     }
 
-    public User(String email, String passwordHash, String apiKey) {
+    public User(String email, String passwordHash, String apiKey, UserRole role) {
         this.email = email;
         this.passwordHash = passwordHash;
         this.apiKey = apiKey;
         this.createdAt=Instant.now();
+        this.role=role;
     }
 
     public UUID getId() {
@@ -60,6 +60,8 @@ public class User {
     public Instant getCreatedAt() {
         return createdAt;
     }
+
+    public UserRole getRole() { return role; }
 
     public void setApiKey(String apiKey) {
         this.apiKey = apiKey;
