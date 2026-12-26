@@ -34,3 +34,11 @@ webhook:
     allow-private-ips: ${WEBHOOK_ALLOW_PRIVATE_IPS:true}
     delivery:
       max-attempts: 5
+      base-delay-seconds: 10
+      max-delay-seconds: 3600
+      connect-timeout-ms: 3000
+      read-timeout-ms: 5000
+      worker-threads: 10
+      batch-size: 50
+      max-consecutive-failures: 10
+      stuck-lock-seconds: 120

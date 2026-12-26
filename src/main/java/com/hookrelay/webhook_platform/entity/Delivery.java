@@ -49,6 +49,9 @@ public class Delivery {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    @Column(name = "locked_at")
+    private Instant lockedAt;
+
     protected Delivery() {
         // Required by JPA/Hibernate
     }
@@ -99,5 +102,41 @@ public class Delivery {
 
     public Instant getUpdatedAt() {
         return updatedAt;
+    }
+
+    public Instant getLockedAt() {
+        return lockedAt;
+    }
+
+    public void markInProgress() {
+        Instant now = Instant.now();
+        this.status = DeliveryStatus.IN_PROGRESS;
+        this.lockedAt = now;
+        this.updatedAt = now;
+    }
+
+    public void markSuccess(int attemptNumber) {
+        Instant now = Instant.now();
+        this.status = DeliveryStatus.SUCCESS;
+        this.attemptCount = attemptNumber;
+        this.lockedAt = null;
+        this.updatedAt = now;
+    }
+
+    public void scheduleRetry(int attemptNumber, Instant nextRetryAt) {
+        Instant now = Instant.now();
+        this.status = DeliveryStatus.RETRYING;
+        this.attemptCount = attemptNumber;
+        this.nextRetryAt = nextRetryAt;
+        this.lockedAt = null;
+        this.updatedAt = now;
+    }
+
+    public void markDead(int attemptNumber) {
+        Instant now = Instant.now();
+        this.status = DeliveryStatus.DEAD;
+        this.attemptCount = attemptNumber;
+        this.lockedAt = null;
+        this.updatedAt = now;
     }
 }

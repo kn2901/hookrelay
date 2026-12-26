@@ -42,6 +42,9 @@ public class WebhookEndpoint {
     @Column(name = "updated_at", nullable = false)
     private Instant updatedAt;
 
+    @Column(name = "consecutive_failures", nullable = false)
+    private int consecutiveFailures;
+
     protected WebhookEndpoint() {
         // Required by JPA/Hibernate
     }
@@ -55,6 +58,7 @@ public class WebhookEndpoint {
         this.status = EndpointStatus.ACTIVE;
         this.createdAt = now;
         this.updatedAt = now;
+        this.consecutiveFailures = 0;
     }
 
     public UUID getId() {
@@ -89,7 +93,31 @@ public class WebhookEndpoint {
         return updatedAt;
     }
 
+    public int getConsecutiveFailures() {
+        return consecutiveFailures;
+    }
+
+    public void recordDeliverySuccess() {
+        if (this.consecutiveFailures > 0) {
+            this.consecutiveFailures = 0;
+            this.updatedAt = Instant.now();
+        }
+    }
+
+    public boolean recordDeadDelivery(int maxConsecutiveFailures) {
+        this.consecutiveFailures++;
+        this.updatedAt = Instant.now();
+        if (this.consecutiveFailures >= maxConsecutiveFailures && this.status == EndpointStatus.ACTIVE) {
+            this.status = EndpointStatus.DISABLED;
+            return true;
+        }
+        return false;
+    }
+
     public void updateDetails(String url, String description, EndpointStatus status) {
+        if (this.status == EndpointStatus.DISABLED && status == EndpointStatus.ACTIVE) {
+            this.consecutiveFailures = 0;
+        }
         this.url = url;
         this.description = description;
         this.status = status;
