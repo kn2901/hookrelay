@@ -6,8 +6,7 @@ import com.hookrelay.webhook_platform.dto.response.EndpointResponse;
 import com.hookrelay.webhook_platform.service.WebhookEndpointService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
-import org.springframework.security.core.annotation.AuthenticationPrincipal;
-import org.springframework.security.oauth2.jwt.Jwt;
+import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.DeleteMapping;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -34,47 +33,47 @@ public class WebhookEndpointController {
     @PostMapping
     @ResponseStatus(HttpStatus.CREATED)
     public EndpointResponse create(
-            @AuthenticationPrincipal Jwt jwt,
+            Authentication authentication,
             @Valid @RequestBody CreateEndpointRequest request) {
-        return endpointService.createEndpoint(extractUserId(jwt), request);
+        return endpointService.createEndpoint(extractUserId(authentication), request);
     }
 
     @GetMapping
-    public List<EndpointResponse> list(@AuthenticationPrincipal Jwt jwt) {
-        return endpointService.listEndpoints(extractUserId(jwt));
+    public List<EndpointResponse> list(Authentication authentication) {
+        return endpointService.listEndpoints(extractUserId(authentication));
     }
 
     @GetMapping("/{id}")
     public EndpointResponse getById(
-            @AuthenticationPrincipal Jwt jwt,
+            Authentication authentication,
             @PathVariable UUID id) {
-        return endpointService.getEndpoint(extractUserId(jwt), id);
+        return endpointService.getEndpoint(extractUserId(authentication), id);
     }
 
     @PutMapping("/{id}")
     public EndpointResponse update(
-            @AuthenticationPrincipal Jwt jwt,
+            Authentication authentication,
             @PathVariable UUID id,
             @Valid @RequestBody UpdateEndpointRequest request) {
-        return endpointService.updateEndpoint(extractUserId(jwt), id, request);
+        return endpointService.updateEndpoint(extractUserId(authentication), id, request);
     }
 
     @PostMapping("/{id}/rotate-secret")
     public EndpointResponse rotateSecret(
-            @AuthenticationPrincipal Jwt jwt,
+            Authentication authentication,
             @PathVariable UUID id) {
-        return endpointService.rotateSecret(extractUserId(jwt), id);
+        return endpointService.rotateSecret(extractUserId(authentication), id);
     }
 
     @DeleteMapping("/{id}")
     @ResponseStatus(HttpStatus.NO_CONTENT)
     public void delete(
-            @AuthenticationPrincipal Jwt jwt,
+            Authentication authentication,
             @PathVariable UUID id) {
-        endpointService.deleteEndpoint(extractUserId(jwt), id);
+        endpointService.deleteEndpoint(extractUserId(authentication), id);
     }
 
-    private UUID extractUserId(Jwt jwt) {
-        return UUID.fromString(jwt.getSubject());
+    private UUID extractUserId(Authentication authentication) {
+        return UUID.fromString(authentication.getName());
     }
 }

@@ -139,4 +139,13 @@ public class Delivery {
         this.lockedAt = null;
         this.updatedAt = now;
     }
+
+    public void replay(int extraAttempts) {
+        Instant now = Instant.now();
+        this.status = DeliveryStatus.PENDING;
+        this.maxAttempts = this.attemptCount + extraAttempts;
+        this.nextRetryAt = now;
+        this.lockedAt = null;
+        this.updatedAt = now;
+    }
 }
