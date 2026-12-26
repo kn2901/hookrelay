@@ -32,3 +32,5 @@ admin:
 webhook:
   security:
     allow-private-ips: ${WEBHOOK_ALLOW_PRIVATE_IPS:true}
+    delivery:
+      max-attempts: 5
