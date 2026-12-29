@@ -1,370 +1,260 @@
 # HookRelay — Webhook Delivery & Management Platform
 
-A production-oriented **Webhook Delivery and Management Platform** built with **Java 21, Spring Boot 4, Spring Security (OAuth2 Resource Server), PostgreSQL 16, Flyway, and Docker**.
+![Java 21](https://img.shields.io/badge/Java-21-ED8B00?style=flat-square&logo=openjdk&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.2-6DB33F?style=flat-square&logo=springboot&logoColor=white)
+![Spring Security](https://img.shields.io/badge/Spring_Security-OAuth2_%2F_JWT-6DB33F?style=flat-square&logo=springsecurity&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=flat-square&logo=postgresql&logoColor=white)
+![Flyway](https://img.shields.io/badge/Flyway-Migrations-CC0200?style=flat-square&logo=flyway&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Containerized-2496ED?style=flat-square&logo=docker&logoColor=white)
+
+A multi-tenant **Webhook Delivery and Management Service** built with **Java 21, Spring Boot, PostgreSQL, Flyway, and Docker** that decouples event production from reliable outbound HTTP webhook delivery.
 
 **Live Demo:** [https://hookrelay-plum.vercel.app](https://hookrelay-plum.vercel.app)
 
 ---
 
-## Table of Contents
+## Problem Statement
 
-- [The Problem](#the-problem)
-- [System Architecture](#system-architecture)
-- [Key Engineering Highlights](#key-engineering-highlights)
-- [Database Schema & Indexes](#database-schema--indexes)
-- [Delivery Lifecycle](#delivery-lifecycle)
-- [REST API Reference](#rest-api-reference)
-- [Outbound Webhook Format & Signature Verification](#outbound-webhook-format--signature-verification)
-- [Configuration & Environment Variables](#configuration--environment-variables)
-- [Running Locally](#running-locally)
-- [Project Structure](#project-structure)
-- [Future Scaling Path](#future-scaling-path)
+When a backend service (such as a payment gateway or order service) notifies external customer URLs directly inside synchronous request threads, four production problems occur immediately:
 
----
+1. **Lost Events During Downtime:** If a receiving server is offline for a few minutes, the HTTP call fails and the notification is permanently lost.
+2. **Thread Starvation:** Slow downstream servers hold request threads open, degrading or crashing the sender's own API under load.
+3. **Lack of Observability & Recovery:** Without an attempt log or replay mechanism, teams cannot diagnose failed webhooks or recover missed events after an outage.
+4. **Spoofing & SSRF Risks:** Unsigned webhooks allow attackers to forge requests to public customer endpoints, while unvalidated destination URLs expose the sender's internal network to Server-Side Request Forgery (SSRF).
 
-## The Problem
-
-When a backend service (such as a payment gateway or SaaS platform) sends HTTP `POST` webhooks directly inside its core API handlers, four production failures occur immediately:
-
-1. **Lost Notifications:** If a customer's receiving server is offline for even a few minutes, the HTTP call fails and the event is lost permanently.
-2. **Thread Starvation:** If a customer's server hangs for 15–30 seconds, the sender's web server threads pile up waiting on slow external I/O, degrading or crashing the sender's own API.
-3. **No Observability or Recovery:** Without attempt-level logging and replay, debugging why a customer missed an event—or re-delivering missed events after an outage—is impossible.
-4. **Spoofing & SSRF Vulnerabilities:** Public webhook URLs can be forged by attackers unless payloads are cryptographically signed, and accepting arbitrary user-submitted URLs exposes the sender's internal network to Server-Side Request Forgery (SSRF).
-
-**HookRelay** solves this by acting as a dedicated, decoupled delivery layer between producer backends and external customer webhook URLs.
+**HookRelay** sits between event producers and external webhook receivers—accepting events durably in milliseconds (`202 Accepted`) and handling fan-out routing, cryptographic signing, exponential backoff retries, circuit breaking, audit logging, and manual/bulk replay in the background.
 
 ---
 
 ## System Architecture
 
-HookRelay strictly separates **fast synchronous ingestion** from **asynchronous background delivery**:
+```mermaid
+flowchart TD
+    Producer["Producer Backend Service"] -->|"POST /api/v1/events (X-API-Key + Idempotency-Key)"| API["HookRelay Spring Boot API"]
+    Client["Tenant / Admin API Client"] -->|"REST API (JWT / X-API-Key)"| API
 
-```text
-  Producer Backend (e.g., Payment Service)          Client / Admin API Caller
-                     │                                          │
-                     │ POST /api/v1/events                      │ JWT / X-API-Key
-                     │ (X-API-Key + Idempotency-Key)            │ (Endpoints / Logs / Replay)
-                     ▼                                          ▼
-┌───────────────────────────────────────────────────────────────────────────────────┐
-│                         HookRelay API (Spring Boot 4)                             │
-│                                                                                   │
-│  ┌────────────────────────────────────┐   ┌────────────────────────────────────┐  │
-│  │        Event Ingestion API         │   │     Endpoint, Logs & Replay API    │  │
-│  │  • Per-tenant idempotency check    │   │  • Register / update / disable URL │  │
-│  │  • Atomic Event + Fan-Out save     │   │  • SSRF DNS/IP validation          │  │
-│  │  • Immediate 202 Accepted (~15ms)  │   │  • Rotate whsec_ signing secrets   │  │
-│  └─────────────────┬──────────────────┘   │  • Query attempts & replay DEAD    │  │
-│                    │                      └─────────────────┬──────────────────┘  │
-│                    └───────────────────┬────────────────────┘                     │
-│                                        ▼                                          │
-│                        ┌───────────────────────────────┐                          │
-│                        │     PostgreSQL 16 (Flyway)    │                          │
-│                        │   users, webhook_endpoints,   │                          │
-│                        │   endpoint_subscriptions,     │                          │
-│                        │   events, deliveries,         │                          │
-│                        │   delivery_attempts           │                          │
-│                        └───────────────┬───────────────┘                          │
-│                                        │ SELECT ... FOR UPDATE SKIP LOCKED        │
-│                                        │ (Backed by Partial Indexes)              │
-│                                        ▼                                          │
-│  ┌─────────────────────────────────────────────────────────────────────────────┐  │
-│  │                 Background Delivery Engine (Bounded Pool)                   │  │
-│  │  • DeliveryDispatcher: polls due jobs (1s) + crash recovery sweeper (60s)   │  │
-│  │  • DeliveryWorker: fresh timestamp + HMAC-SHA256 sign + HTTP POST           │  │
-│  │  • Strict 3s connect / 5s read timeouts + HTTP redirects disabled           │  │
-│  │  • Exponential backoff + jitter + auto-disable circuit breaker              │  │
-│  └─────────────────────────────────────┬───────────────────────────────────────┘  │
-└────────────────────────────────────────┼──────────────────────────────────────────┘
-                                         │ Signed HTTPS POST
-                                         ▼
-                             Customer Webhook Endpoints
+    subgraph Core["HookRelay Backend (Spring Boot)"]
+        API --> Ingest["Event Ingestion & Atomic Fan-Out"]
+        API --> Mgmt["Endpoint Management, SSRF Guard & Replay Service"]
+        Ingest --> DB[("PostgreSQL 16 (Flyway V1-V5)")]
+        Mgmt --> DB
+
+        DB -->|"SELECT ... FOR UPDATE SKIP LOCKED"| Dispatcher["Scheduled Dispatcher & Crash Recovery Sweeper"]
+        Dispatcher --> Pool["Bounded Worker Thread Pool"]
+        Pool --> Signer["HMAC-SHA256 Signer + Hardened RestClient"]
+    end
+
+    Signer -->|"Signed HTTP POST (3s connect / 5s read timeout)"| SubA["Subscriber Endpoint A"]
+    Signer -->|"Signed HTTP POST (isolated retries)"| SubB["Subscriber Endpoint B"]
+```
+
+### Delivery State Machine
+
+```mermaid
+stateDiagram-v2
+    [*] --> PENDING: Event fanned out to active endpoint
+    PENDING --> IN_PROGRESS: Claimed via FOR UPDATE SKIP LOCKED
+    RETRYING --> IN_PROGRESS: next_retry_at <= NOW()
+    IN_PROGRESS --> SUCCESS: HTTP 2xx response
+    IN_PROGRESS --> RETRYING: Non-2xx or timeout (attempt < max_attempts)
+    IN_PROGRESS --> DEAD: Exhausted max_attempts
+    IN_PROGRESS --> RETRYING: Crash Recovery Sweeper (stale locked_at)
+    DEAD --> PENDING: Manual or Bulk Replay (+3 attempts)
+    SUCCESS --> [*]
 ```
 
 ---
 
-## Key Engineering Highlights
+## Key System Design & Engineering Decisions
 
-### 1. Decoupled Ingestion & Atomic Fan-Out
-- `POST /api/v1/events` performs **zero outbound HTTP calls**.
-- Inside a single `@Transactional` block, HookRelay persists the immutable `Event`, queries all matching `ACTIVE` endpoints subscribed to `eventType`, creates one `PENDING` row per endpoint in `deliveries`, and returns **`202 Accepted`** immediately.
-- Because delivery jobs are persisted to PostgreSQL before returning `202`, events survive server restarts or crashes.
+### 1. Decoupled Ingestion & Atomic Fan-Out (`202 Accepted`)
+`POST /api/v1/events` performs **zero outbound network calls**. Inside a single `@Transactional` boundary, it checks `(user_id, idempotency_key)`, persists the immutable `Event`, fans out one `PENDING` `Delivery` row per matching `ACTIVE` endpoint, and immediately returns `202 Accepted`.
 
-### 2. Multi-Instance Safe Queue (`FOR UPDATE SKIP LOCKED`)
-- `DeliveryDispatcher` polls due deliveries every second using:
-  ```sql
-  SELECT * FROM deliveries
-  WHERE status IN ('PENDING', 'RETRYING')
-    AND next_retry_at <= NOW()
-  ORDER BY next_retry_at ASC
-  LIMIT :batchSize
-  FOR UPDATE SKIP LOCKED;
-  ```
-- Multiple backend instances can run concurrently without claiming the same delivery twice or blocking on row locks.
-- Claimed deliveries are updated to `IN_PROGRESS` with `locked_at = NOW()` and committed **before** submitting IDs to the bounded `ThreadPoolTaskExecutor` (`10` worker threads with graceful shutdown).
+### 2. Multi-Instance Safe PostgreSQL Queue (`FOR UPDATE SKIP LOCKED`)
+Instead of introducing premature broker complexity, PostgreSQL acts as a durable transactional queue:
+- Workers claim batches using `SELECT * FROM deliveries WHERE status IN ('PENDING', 'RETRYING') AND next_retry_at <= NOW() ORDER BY next_retry_at ASC LIMIT :batchSize FOR UPDATE SKIP LOCKED`.
+- Multiple application instances can poll concurrently without locking contention or double-sending the same webhook.
+- Two **partial indexes** (`idx_deliveries_due` on `PENDING`/`RETRYING` rows and `idx_deliveries_stuck` on `IN_PROGRESS` rows) ensure polling only scans active work even when historical `SUCCESS` rows grow into the millions.
 
-### 3. Non-Blocking Database Connections
-- Outbound HTTP requests in `DeliveryWorker` execute **outside** any database transaction.
-- Only the final state transition (`DeliveryAttempt` insert + `Delivery` status update + `WebhookEndpoint` circuit breaker update) runs inside a brief `TransactionTemplate` block—ensuring slow external receivers never exhaust the HikariCP connection pool.
-- Response bodies are capped at 2 KB via `InputStream.readNBytes(2048)` to protect both JVM heap and database storage.
+### 3. No Database Connections Held During Network I/O
+Holding `@Transactional` across a 5-second outbound HTTP timeout would quickly exhaust HikariCP connections. `DeliveryWorker` executes the outbound HTTP `POST` **outside** any database transaction, then uses Spring's `TransactionTemplate` for a fast (~2ms) atomic write that records the `DeliveryAttempt`, updates `Delivery` status, and updates the endpoint's failure counter.
 
-### 4. Exponential Backoff with Jitter & Circuit Breaker
-- Failed attempts (non-2xx responses, timeouts, or network errors) are rescheduled using capped exponential backoff plus 0%–20% random jitter (`ThreadLocalRandom`) to prevent synchronized **Thundering Herd** retry spikes:
-  $$\text{delay} = \min(\text{baseDelay} \times 2^{\text{attempt}-1},\ \text{maxDelay}) + \text{random}(0,\ 0.2 \times \text{delay})$$
-- After `max_attempts` (default `5`), a delivery transitions to `DEAD` and increments `webhook_endpoints.consecutive_failures`.
-- Once an endpoint hits `max-consecutive-failures` (default `10`) dead deliveries in a row, it is automatically switched to `DISABLED` (circuit breaker) so permanently broken URLs never starve healthy customers. Any successful `2xx` delivery resets `consecutive_failures` to `0`.
+### 4. Exponential Backoff with Random Jitter
+Failed attempts reschedule using capped exponential backoff with 0–20% random jitter:
 
-### 5. Crash Recovery Sweeper
-- If a server crashes mid-delivery while a job is `IN_PROGRESS`, a `@Scheduled` sweeper runs every 60 seconds and resets rows where `status = 'IN_PROGRESS' AND locked_at < NOW() - 120s` back to `RETRYING` so no job is ever permanently orphaned.
+$$\text{delay} = \min\left(\text{baseDelay} \times 2^{\text{attempt} - 1},\ \text{maxDelay}\right) + \text{random}(0,\ 0.2 \times \text{delay})$$
 
-### 6. Cryptographic Security, Replay Protection & SSRF Defense
-- **Stripe-Style HMAC-SHA256 Signing:** Every attempt generates a fresh Unix timestamp and signs `<timestamp>.<rawBody>` using the endpoint's unique `whsec_` secret, sent in `X-Webhook-Signature: t=<unix>,v1=<hex>`.
-- **Timing-Safe Verification:** Signature verification uses `MessageDigest.isEqual(...)` to prevent timing side-channel attacks and enforces a 5-minute timestamp window against replay attacks.
-- **Dual-Layer SSRF Protection:**
-  1. `UrlValidator` restricts schemes to `http`/`https`, resolves hostnames via `InetAddress.getAllByName`, and blocks loopback (`127.0.0.0/8`, `::1`), private LAN (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local/cloud metadata (`169.254.0.0/16`), and multicast ranges (`allow-private-ips=false` in production).
-  2. Outbound `HttpClient` sets `HttpClient.Redirect.NEVER` to prevent `302` redirect SSRF bypasses.
+Jitter spreads retry bursts across time so hundreds of webhooks failing during a downstream outage do not slam the recovering receiver at the exact same second (*Thundering Herd* problem).
 
-### 7. Multi-Tenant Authentication & End-to-End Idempotency
-- **Dual Authentication:** Stateless JWT authentication via **Spring Security OAuth2 Resource Server** (`HS256` with `NimbusJwtEncoder`/`NimbusJwtDecoder`) alongside `X-API-Key` (`wk_live_...`) authentication for machine-to-machine producer calls, plus role-based access control (`ADMIN` / `CLIENT`).
-- **Tenant Isolation:** Every endpoint, event, delivery, and attempt query is scoped to the authenticated `userId`.
-- **Idempotency:** Scoped `UNIQUE (user_id, idempotency_key)` on `events` ensures producer retries never create duplicate deliveries; stable `X-Event-Id` headers allow receivers to handle at-least-once delivery idempotently.
+### 5. Crash Recovery & Automatic Circuit Breaker
+- **Crash Recovery Sweeper:** If an application instance crashes mid-delivery after marking a row `IN_PROGRESS`, a scheduled sweeper identifies rows whose `locked_at` timestamp is older than `stuck-lock-seconds` (120s) and resets them to `RETRYING`.
+- **Consecutive-Failure Circuit Breaker:** Each endpoint tracks `consecutive_failures` (reset to `0` on any `2xx` delivery). If an endpoint reaches `max-consecutive-failures` (10) consecutive `DEAD` deliveries, it is automatically switched to `DISABLED` so abandoned URLs stop consuming worker threads.
+
+### 6. Security: HMAC-SHA256, Replay Protection & Two-Layer SSRF Defense
+- **Timestamped Signatures:** Every attempt generates a fresh Unix timestamp and signs `<timestamp>.<rawBody>` using the endpoint's `whsec_` secret (`X-Webhook-Signature: t=<unix>,v1=<hex>`), binding the timestamp into the MAC to prevent replay attacks while supporting constant-time verification (`MessageDigest.isEqual`) and zero-downtime secret rotation.
+- **SSRF Protection:**
+  1. **Registration/Update Time (`UrlValidator`):** Enforces `http`/`https` schemes, resolves all DNS A/AAAA records via `InetAddress.getAllByName`, and blocks loopback, private LAN, link-local (`169.254.169.254` cloud metadata), and multicast IPs in production.
+  2. **Delivery Time (`DeliveryConfig`):** Disables HTTP redirects (`HttpClient.Redirect.NEVER`) so a public URL cannot `302` redirect a worker into an internal network address.
+- **Dual Auth & Tenant Isolation:** Supports both stateless **JWT Bearer authentication** (Spring Security OAuth2 Resource Server, `HS256`) and machine-to-machine **`X-API-Key`** authentication, with Role-Based Access Control (`ADMIN`, `CLIENT`) and strict `user_id` ownership checks on every query.
 
 ---
 
-## Database Schema & Indexes
+## Database Schema (Flyway Migrations `V1`–`V5`)
 
-Schema evolution is managed strictly with **Flyway migrations (`V1`–`V5`)** and Hibernate `ddl-auto: validate` (`open-in-view: false`):
+Hibernate runs with `ddl-auto: validate` and `open-in-view: false`; all schema changes are version-controlled via Flyway:
 
-```text
-users (1) ──────< (N) webhook_endpoints (1) ──────< (N) endpoint_subscriptions
-  │                           │
- (1)                         (1)
-  │                           │
-  ▼ (N)                       ▼ (N)
-events (1) ─────────────< (N) deliveries (1) ──────< (N) delivery_attempts
-```
-
-| Table | Purpose | Key Constraints / Indexes |
+| Table | Purpose | Key Constraints & Indexes |
 |---|---|---|
-| `users` | Tenant accounts, BCrypt password hashes, `wk_live_` API keys, and roles (`ADMIN` / `CLIENT`) | `UNIQUE (email)`, `UNIQUE (api_key)` |
-| `webhook_endpoints` | Registered destination URLs, `whsec_` HMAC secrets, `ACTIVE`/`DISABLED` status, `consecutive_failures` | `idx_webhook_endpoints_user_id` |
-| `endpoint_subscriptions` | Event types each endpoint listens to | `UNIQUE (endpoint_id, event_type)`, `idx_endpoint_subscriptions_event_type` |
-| `events` | Immutable event log and serialized JSON payloads | `UNIQUE (user_id, idempotency_key)`, `idx_events_user_created` |
-| `deliveries` | Current state of each `(event, endpoint)` delivery job (`status`, `attempt_count`, `next_retry_at`, `locked_at`) | `UNIQUE (event_id, endpoint_id)`, **Partial Indexes** `idx_deliveries_due` & `idx_deliveries_stuck` |
-| `delivery_attempts` | Immutable audit trail of every HTTP attempt (`http_status_code`, truncated `response_body`, `error_message`, `latency_ms`) | `idx_delivery_attempts_delivery_id` |
-
-**Why Partial Indexes?**
-Over time, `deliveries` accumulates millions of completed `SUCCESS`/`DEAD` rows. Partial indexes keep worker polling and crash recovery instantaneous forever:
-```sql
-CREATE INDEX idx_deliveries_due
-    ON deliveries (next_retry_at)
-    WHERE status IN ('PENDING', 'RETRYING');
-
-CREATE INDEX idx_deliveries_stuck
-    ON deliveries (locked_at)
-    WHERE status = 'IN_PROGRESS';
-```
+| `users` | Tenant & admin accounts, BCrypt password hashes, `wk_live_` API keys, and role (`ADMIN` / `CLIENT`) | `UNIQUE (email)`, `UNIQUE (api_key)` |
+| `webhook_endpoints` | Destination URLs, `whsec_` signing secrets, `ACTIVE`/`DISABLED` status, and `consecutive_failures` | `FK (user_id) ON DELETE CASCADE`, `idx_webhook_endpoints_user_id` |
+| `endpoint_subscriptions` | Many-to-one event type subscriptions per endpoint | `UNIQUE (endpoint_id, event_type)`, `idx_endpoint_subscriptions_event_type` |
+| `events` | Immutable ingested event payloads and producer idempotency keys | `UNIQUE (user_id, idempotency_key)`, `idx_events_user_created` |
+| `deliveries` | Current state of each `(event, endpoint)` delivery job (`status`, `attempt_count`, `next_retry_at`, `locked_at`) | `UNIQUE (event_id, endpoint_id)`, partial indexes `idx_deliveries_due` & `idx_deliveries_stuck` |
+| `delivery_attempts` | Immutable audit log of every HTTP try (status code, truncated 2 KB response body, error, `latency_ms`) | `idx_delivery_attempts_delivery_id (delivery_id, attempt_number)` |
 
 ---
 
-## Delivery Lifecycle
+## Outbound Webhook Contract
 
-```text
-               ┌──────────┐
-  Fan-Out ───▶ │ PENDING  │ ◀───────────────────── Manual / Bulk Replay
-               └────┬─────┘                        (keeps attempt history,
-                    │ Claimed (SKIP LOCKED)         adds +3 max_attempts)
-                    ▼
-             ┌─────────────┐  Crash Sweeper (locked_at > 120s)
-             │ IN_PROGRESS │ ───────────────────┐
-             └──┬───────┬──┘                    │
-         2xx    │       │ Non-2xx / Timeout     │
-                ▼       ▼                       ▼
-         ┌─────────┐  ┌──────────┐ (attempts < max)
-         │ SUCCESS │  │ RETRYING │ ──────────────┐
-         └─────────┘  └────┬─────┘               │
-                           │ attempts == max     │ next_retry_at <= NOW()
-                           ▼                     │
-                       ┌──────┐                  │
-                       │ DEAD │                  └──▶ Back to IN_PROGRESS
-                       └──────┘
-```
+Every webhook `POST` sent to a subscriber endpoint includes a signed JSON envelope and verification headers:
 
----
+```http
+POST https://api.merchant.com/webhooks/payments HTTP/1.1
+Content-Type: application/json
+User-Agent: HookRelay-Webhook/1.0
+X-Event-Id: 864a4511-1490-40e4-865b-50f64f512b2b
+X-Delivery-Id: 0a68aa61-0299-4680-8623-7fcddac9e98f
+X-Event-Type: payment.success
+X-Webhook-Timestamp: 1735238261
+X-Webhook-Signature: t=1735238261,v1=a4f92c8e7b1d4e09...
 
-## REST API Reference
-
-All protected routes accept either `Authorization: Bearer <jwt>` or `X-API-Key: <wk_live_...>`. Errors use RFC 9457 `ProblemDetail` JSON.
-
-### Health & Authentication
-| Method & Path | Auth | Status | Description |
-|---|---|---|---|
-| `GET /health` | Public | `200` | Service health check (`{"status":"UP"}`) |
-| `POST /api/v1/auth/register` | Public | `201` | Register a new `CLIENT` account and return JWT + `apiKey` |
-| `POST /api/v1/auth/login` | Public | `200` | Authenticate with email/password and return JWT |
-| `GET /api/v1/auth/me` | Auth | `200` | Return authenticated user profile and API key |
-| `POST /api/v1/admin/users` | `ADMIN` | `201` | Provision a new client account |
-| `GET /api/v1/admin/users` | `ADMIN` | `200` | List all accounts |
-
-### Webhook Endpoints
-| Method & Path | Auth | Status | Description |
-|---|---|---|---|
-| `POST /api/v1/endpoints` | Auth | `201` | Register a webhook URL (SSRF-validated) and event subscriptions |
-| `GET /api/v1/endpoints` | Auth | `200` | List all endpoints and subscriptions owned by the caller |
-| `GET /api/v1/endpoints/{id}` | Auth | `200` | Fetch a single owned endpoint |
-| `PUT /api/v1/endpoints/{id}` | Auth | `200` | Update URL, description, `ACTIVE`/`DISABLED` status, or subscriptions |
-| `POST /api/v1/endpoints/{id}/rotate-secret` | Auth | `200` | Generate a new `whsec_` HMAC signing secret |
-| `DELETE /api/v1/endpoints/{id}` | Auth | `204` | Delete endpoint and cascade subscriptions/deliveries |
-
-### Events, Deliveries & Replay
-| Method & Path | Auth | Status | Description |
-|---|---|---|---|
-| `POST /api/v1/events` | Auth | `202` | Ingest event (supports `Idempotency-Key` header) and fan out deliveries |
-| `GET /api/v1/events` | Auth | `200` | List ingested events with queued delivery counts |
-| `GET /api/v1/deliveries` | Auth | `200` | List deliveries (optional `?status=PENDING\|IN_PROGRESS\|SUCCESS\|RETRYING\|DEAD`) |
-| `GET /api/v1/deliveries/{id}` | Auth | `200` | Fetch delivery metadata and retry schedule |
-| `GET /api/v1/deliveries/{id}/attempts` | Auth | `200` | Inspect ordered HTTP attempt history (status, latency, response, error) |
-| `POST /api/v1/deliveries/{id}/replay` | Auth | `202` | Re-queue a `DEAD` delivery with +3 attempts while preserving history |
-| `POST /api/v1/endpoints/{id}/replay-dead` | Auth | `202` | Bulk-replay all `DEAD` deliveries for an owned endpoint |
-
-### Quick API Example
-
-```bash
-# 1. Register an account
-curl -X POST http://localhost:8080/api/v1/auth/register \
-  -H "Content-Type: application/json" \
-  -d '{"email":"dev@company.com","password":"password123"}'
-
-# 2. Register a webhook endpoint
-curl -X POST http://localhost:8080/api/v1/endpoints \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: wk_live_..." \
-  -d '{
-    "url": "https://your-service.com/webhooks",
-    "description": "Order Service",
-    "eventTypes": ["payment.success", "payment.failed"]
-  }'
-
-# 3. Publish an event (returns 202 Accepted immediately)
-curl -X POST http://localhost:8080/api/v1/events \
-  -H "Content-Type: application/json" \
-  -H "X-API-Key: wk_live_..." \
-  -H "Idempotency-Key: pay_order_1001" \
-  -d '{
-    "eventType": "payment.success",
-    "payload": { "orderId": "ORD-1001", "amount": 4999, "currency": "INR" }
-  }'
-```
-
----
-
-## Outbound Webhook Format & Signature Verification
-
-Each outbound `POST` delivered by `DeliveryWorker` includes:
-
-**Headers:**
-- `X-Webhook-Signature`: `t=<unix_seconds>,v1=<hmac_sha256_hex>`
-- `X-Webhook-Timestamp`: `<unix_seconds>` (regenerated fresh on every retry attempt)
-- `X-Event-Id`: Stable event UUID (use for idempotent deduplication)
-- `X-Event-Type`: Event name (e.g., `payment.success`)
-- `X-Delivery-Id`: Delivery job UUID
-
-**JSON Envelope:**
-```json
 {
   "id": "864a4511-1490-40e4-865b-50f64f512b2b",
   "type": "payment.success",
   "createdAt": "2026-12-26T18:37:40.344909Z",
   "data": {
-    "orderId": "ORD-1001",
+    "orderId": "ORD-1002",
     "amount": 4999,
     "currency": "INR"
   }
 }
 ```
 
-**Verifying in Java:**
+**Verifying the signature on a receiving service (Java):**
 ```java
-String signedPayload = timestamp + "." + rawRequestBody;
 Mac mac = Mac.getInstance("HmacSHA256");
-mac.init(new SecretKeySpec(endpointSecret.getBytes(UTF_8), "HmacSHA256"));
-String expected = HexFormat.of().formatHex(mac.doFinal(signedPayload.getBytes(UTF_8)));
-
+mac.init(new SecretKeySpec(endpointSecret.getBytes(StandardCharsets.UTF_8), "HmacSHA256"));
+String expected = HexFormat.of().formatHex(
+    mac.doFinal((timestamp + "." + rawRequestBody).getBytes(StandardCharsets.UTF_8))
+);
 boolean valid = MessageDigest.isEqual(
-        expected.getBytes(UTF_8),
-        receivedV1.getBytes(UTF_8)
+    expected.getBytes(StandardCharsets.UTF_8),
+    receivedV1.getBytes(StandardCharsets.UTF_8)
 );
 ```
 
 ---
 
-## Configuration & Environment Variables
+## REST API Reference
 
-| Variable | Default (Local Dev) | Description |
-|---|---|---|
-| `PORT` | `8080` | HTTP server port |
-| `SPRING_DATASOURCE_URL` | `jdbc:postgresql://localhost:5433/webhook_db` | PostgreSQL JDBC URL |
-| `SPRING_DATASOURCE_USERNAME` | `webhook_user` | Database username |
-| `SPRING_DATASOURCE_PASSWORD` | `webhook_pass` | Database password |
-| `JWT_SECRET` | Local dev key (≥ 32 chars) | HS256 signing secret for JWTs |
-| `WEBHOOK_ALLOW_PRIVATE_IPS` | `true` (`false` in prod) | Enables/disables SSRF private-IP blocking |
-| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Comma-separated allowed CORS origins |
+Error responses follow the **RFC 9457 (`application/problem+json`)** `ProblemDetail` standard.
 
-Delivery tuning properties in `application.yml` (`webhook.delivery.*`): `max-attempts` (`5`), `base-delay-seconds` (`10`), `max-delay-seconds` (`3600`), `connect-timeout-ms` (`3000`), `read-timeout-ms` (`5000`), `worker-threads` (`10`), `batch-size` (`50`), `max-consecutive-failures` (`10`), `stuck-lock-seconds` (`120`).
+| Method | Endpoint | Auth | Status | Description |
+|---|---|---|---|---|
+| `POST` | `/api/v1/auth/register` | Public | `201` | Register a client account; returns JWT & `wk_live_` API key |
+| `POST` | `/api/v1/auth/login` | Public | `200` | Authenticate with email/password and issue JWT |
+| `GET` | `/api/v1/auth/me` | JWT / API Key | `200` | Get authenticated account profile & API key |
+| `POST` | `/api/v1/admin/users` | JWT (`ADMIN`) | `201` | Provision a new client account (RBAC-protected) |
+| `GET` | `/api/v1/admin/users` | JWT (`ADMIN`) | `200` | List all registered accounts |
+| `POST` | `/api/v1/endpoints` | JWT / API Key | `201` | Register a webhook URL + event subscriptions (SSRF-validated) |
+| `GET` | `/api/v1/endpoints` | JWT / API Key | `200` | List all endpoints owned by the authenticated tenant |
+| `GET` | `/api/v1/endpoints/{id}` | JWT / API Key | `200` | Fetch a single endpoint and its subscribed events |
+| `PUT` | `/api/v1/endpoints/{id}` | JWT / API Key | `200` | Update URL, description, `ACTIVE`/`DISABLED` status, or events |
+| `POST` | `/api/v1/endpoints/{id}/rotate-secret` | JWT / API Key | `200` | Generate and rotate a fresh `whsec_` signing secret |
+| `DELETE` | `/api/v1/endpoints/{id}` | JWT / API Key | `204` | Delete endpoint and cascade subscriptions/deliveries |
+| `POST` | `/api/v1/events` | API Key / JWT | `202` | Ingest an event (`Idempotency-Key` header optional) & fan out |
+| `GET` | `/api/v1/events` | API Key / JWT | `200` | List ingested events with queued delivery counts |
+| `GET` | `/api/v1/deliveries` | JWT / API Key | `200` | List deliveries (optional `?status=PENDING\|RETRYING\|SUCCESS\|DEAD`) |
+| `GET` | `/api/v1/deliveries/{id}` | JWT / API Key | `200` | Get details for a specific delivery |
+| `GET` | `/api/v1/deliveries/{id}/attempts` | JWT / API Key | `200` | Get ordered HTTP attempt logs, status codes, errors & latency |
+| `POST` | `/api/v1/deliveries/{id}/replay` | JWT / API Key | `202` | Re-queue a `DEAD` delivery (+3 attempts, preserving history) |
+| `POST` | `/api/v1/endpoints/{id}/replay-dead` | JWT / API Key | `202` | Bulk-replay all `DEAD` deliveries for an endpoint |
+| `GET` | `/health` | Public | `200` | Service health check (`{"status": "UP"}`) |
+
+---
+
+## Tech Stack
+
+- **Language & Runtime:** Java 21
+- **Framework:** Spring Boot 4.2 (`Spring Web MVC`, `RestClient`, `Spring Data JPA`, `Bean Validation`, `Spring Scheduling`)
+- **Security:** Spring Security, OAuth2 Resource Server (Nimbus `HS256` JWT), `BCrypt`, custom `X-API-Key` filter, `javax.crypto.Mac` (`HmacSHA256`)
+- **Database & Migrations:** PostgreSQL 16, Flyway (`V1`–`V5`), HikariCP
+- **Containerization & Build:** Maven, Multi-stage Docker (`eclipse-temurin:21-jre-alpine`), Docker Compose
 
 ---
 
 ## Running Locally
 
 ### Prerequisites
-- Java 21
-- Docker & Docker Compose
+- **Java 21+**
+- **Docker & Docker Compose**
 
-### Steps
+### 1. Start PostgreSQL
 ```bash
-# 1. Start PostgreSQL 16 (mapped to localhost:5433)
 docker compose up -d
-
-# 2. Run the Spring Boot application (Flyway automatically applies V1-V5)
-./mvnw spring-boot:run
-
-# 3. Verify health
-curl http://localhost:8080/health
 ```
 
-### Production Docker Build
+### 2. Run the Spring Boot Service
 ```bash
-docker build -t hookrelay .
-docker run -p 8080:8080 \
-  -e SPRING_DATASOURCE_URL=jdbc:postgresql://<host>/<db>?sslmode=require \
-  -e SPRING_DATASOURCE_USERNAME=<user> \
-  -e SPRING_DATASOURCE_PASSWORD=<pass> \
-  -e JWT_SECRET=<32+-char-secret> \
-  -e WEBHOOK_ALLOW_PRIVATE_IPS=false \
-  hookrelay
+./mvnw spring-boot:run
+```
+On startup, Flyway automatically executes `V1`–`V5` and starts the API on `http://localhost:8080`.
+
+### 3. Quick API Walkthrough (`cURL`)
+
+```bash
+# 1. Create an account (returns JWT token and wk_live_... apiKey)
+curl -s -X POST http://localhost:8080/api/v1/auth/register \
+  -H "Content-Type: application/json" \
+  -d '{"email":"dev@company.com","password":"password123"}'
+
+# 2. Register a webhook destination URL
+curl -s -X POST http://localhost:8080/api/v1/endpoints \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <YOUR_API_KEY>" \
+  -d '{
+    "url": "https://webhook.site/<your-id>",
+    "description": "Order Fulfillment Service",
+    "eventTypes": ["payment.success", "order.shipped"]
+  }'
+
+# 3. Publish an event (returns 202 Accepted immediately)
+curl -i -X POST http://localhost:8080/api/v1/events \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <YOUR_API_KEY>" \
+  -H "Idempotency-Key: pay_501" \
+  -d '{
+    "eventType": "payment.success",
+    "payload": { "orderId": "ORD-501", "amount": 4999, "currency": "INR" }
+  }'
+
+# 4. Inspect deliveries and attempt logs
+curl -s http://localhost:8080/api/v1/deliveries \
+  -H "X-API-Key: <YOUR_API_KEY>"
 ```
 
 ---
 
-## Project Structure
+## Environment Configuration
 
-```text
-src/main/java/com/hookrelay/webhook_platform/
-├── config/          # SecurityConfig (JWT + API Key + CORS), DeliveryConfig (RestClient + ThreadPool)
-├── controller/      # AuthController, AdminUserController, WebhookEndpointController, EventController, DeliveryController, HealthController
-├── dto/             # Java record request/response DTOs with Jakarta Validation
-├── entity/          # JPA entities (User, WebhookEndpoint, EndpointSubscription, Event, Delivery, DeliveryAttempt)
-├── exception/       # GlobalExceptionHandler (RFC 9457 ProblemDetail)
-├── repository/      # Spring Data JPA repositories + SKIP LOCKED & crash-recovery queries
-├── security/        # TokenService, ApiKeyAuthenticationFilter, ApiKeyGenerator, WebhookSecretGenerator, HmacSigner, UrlValidator
-├── service/         # AuthService, WebhookEndpointService, EventService, DeliveryService
-└── worker/          # DeliveryDispatcher, DeliveryWorker, BackoffCalculator
-src/main/resources/
-├── application.yml
-└── db/migration/    # Flyway SQL migrations V1 through V5
-```
+All settings in `src/main/resources/application.yml` are externalized with sensible local defaults:
 
----
-
-## Future Scaling Path
-
-The PostgreSQL-backed queue (`FOR UPDATE SKIP LOCKED` + partial indexes) handles moderate-to-high throughput with minimal operational overhead and strong transactional consistency. At higher event volumes (thousands of events/sec), the `DeliveryDispatcher` polling layer can be replaced with **RabbitMQ** using per-delay TTL queues and a Dead Letter Exchange (DLX) while keeping PostgreSQL as the source of truth for delivery logs and replays.
+| Environment Variable | Default (Local) | Description |
+|---|---|---|
+| `PORT` | `8080` | HTTP server port |
+| `SPRING_DATASOURCE_URL` | `jdbc:postgresql://localhost:5433/webhook_db` | PostgreSQL JDBC URL |
+| `SPRING_DATASOURCE_USERNAME` | `webhook_user` | Database user |
+| `SPRING_DATASOURCE_PASSWORD` | `webhook_pass` | Database password |
+| `JWT_SECRET` | *(local dev key)* | `HS256` signing key (minimum 32 bytes) |
+| `WEBHOOK_ALLOW_PRIVATE_IPS` | `true` (`false` in prod) | Blocks private/loopback/metadata IPs when `false` |
+| `CORS_ALLOWED_ORIGINS` | `http://localhost:5173` | Comma-separated allowed origins |
