@@ -85,7 +85,7 @@ async function request(path, { method = 'GET', body, headers = {}, auth = true }
       throw err;
     }
     throw new ApiError(
-      'Unable to reach the HookRelay server. Please verify the backend is running.',
+      'Unable to connect right now. Please try again in a moment.',
       0
     );
   } finally {
