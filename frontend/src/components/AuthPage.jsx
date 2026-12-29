@@ -193,7 +193,7 @@ export function AuthPage({ onAuthenticated, slowServer }) {
                 {slowServer && (
                   <div className="mb-4 flex items-center gap-2 rounded-xl bg-amber-50 px-3.5 py-2.5 text-xs text-amber-800 ring-1 ring-amber-200/80">
                     <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                    <span>Waking up server — first request may take a few seconds...</span>
+                    <span>Still connecting — please wait a moment...</span>
                   </div>
                 )}
 

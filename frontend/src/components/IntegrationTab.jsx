@@ -50,7 +50,8 @@ export function IntegrationTab({ user, endpoints = [], onNavigate, onNotify }) {
         "eventType", "payment.success",
         "payload", Map.of("orderId", "ORD-1001", "amount", 4999)
     ))
-    .retrieve();`;
+    .retrieve()
+    .toBodilessEntity();`;
   }
 
   const verifySnippets = {

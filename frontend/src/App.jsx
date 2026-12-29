@@ -159,7 +159,7 @@ export default function App() {
         <span className="text-sm font-medium text-slate-700">Loading workspace...</span>
         {slowServer && (
           <span className="text-xs text-slate-400">
-            Waking up server — this may take a few seconds...
+            Still connecting — please wait a moment...
           </span>
         )}
       </div>
