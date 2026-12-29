@@ -37,7 +37,19 @@ public class AuthService {
     }
 
     @Transactional
+    public AuthResponse register(AuthRequest request) {
+        User user = saveNewClient(request);
+        String token = tokenService.generateToken(user);
+        return new AuthResponse(
+                token, user.getId(), user.getEmail(), user.getRole(), user.getApiKey());
+    }
+
+    @Transactional
     public UserResponse createClientUser(AuthRequest request) {
+        return toUserResponse(saveNewClient(request));
+    }
+
+    private User saveNewClient(AuthRequest request) {
         String normalizedEmail = request.email().trim().toLowerCase();
 
         if (userRepository.existsByEmail(normalizedEmail)) {
@@ -47,10 +59,8 @@ public class AuthService {
         String passwordHash = passwordEncoder.encode(request.password());
         String apiKey = apiKeyGenerator.generate();
 
-        User user = userRepository.save(
+        return userRepository.save(
                 new User(normalizedEmail, passwordHash, apiKey, UserRole.CLIENT));
-
-        return toUserResponse(user);
     }
 
     @Transactional(readOnly = true)

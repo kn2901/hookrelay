@@ -1,0 +1,7 @@
+frontend/
+target/
+.git/
+.idea/
+*.log
+.DS_Store
+docker-compose.yml

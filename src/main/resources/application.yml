@@ -1,14 +1,14 @@
 server:
-  port: 8080
+  port: ${PORT:8080}
 
 spring:
   application:
     name: webhook-platform
 
   datasource:
-    url: jdbc:postgresql://localhost:5433/webhook_db
-    username: webhook_user
-    password: webhook_pass
+    url: ${SPRING_DATASOURCE_URL:jdbc:postgresql://localhost:5433/webhook_db}
+    username: ${SPRING_DATASOURCE_USERNAME:webhook_user}
+    password: ${SPRING_DATASOURCE_PASSWORD:webhook_pass}
 
   jpa:
     hibernate:
@@ -16,7 +16,7 @@ spring:
     open-in-view: false
     properties:
       hibernate:
-        format_sql: true
+        format_sql: ${HIBERNATE_FORMAT_SQL:false}
 
   flyway:
     enabled: true
@@ -25,23 +25,19 @@ jwt:
   secret: ${JWT_SECRET:local-dev-signing-key-for-hookrelay-minimum-32-chars}
   expiration-seconds: 86400
 
-admin:
-  email: ${ADMIN_EMAIL:admin@hookrelay.dev}
-  password: ${ADMIN_PASSWORD:admin12345}
-
 webhook:
   security:
     allow-private-ips: ${WEBHOOK_ALLOW_PRIVATE_IPS:true}
-    delivery:
-      max-attempts: 5
-      base-delay-seconds: 10
-      max-delay-seconds: 3600
-      connect-timeout-ms: 3000
-      read-timeout-ms: 5000
-      worker-threads: 10
-      batch-size: 50
-      max-consecutive-failures: 10
-      stuck-lock-seconds: 120
+  delivery:
+    max-attempts: 5
+    base-delay-seconds: 10
+    max-delay-seconds: 3600
+    connect-timeout-ms: 3000
+    read-timeout-ms: 5000
+    worker-threads: 10
+    batch-size: 50
+    max-consecutive-failures: 10
+    stuck-lock-seconds: 120
 
 cors:
   allowed-origins: ${CORS_ALLOWED_ORIGINS:http://localhost:5173}
